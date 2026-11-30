@@ -40,6 +40,18 @@ type tagXML struct {
 	Value string `xml:"Value"`
 }
 
+// validateTag checks one tag against S3's key/value constraints; lengths are
+// counted in Unicode characters.
+func validateTag(key, value string) error {
+	if key == "" || utf8.RuneCountInString(key) > maxTagKeyLen || strings.HasPrefix(key, "aws:") || !isValidTagText(key) {
+		return errInvalidTag("The TagKey you have provided is invalid.")
+	}
+	if utf8.RuneCountInString(value) > maxTagValueLen || !isValidTagText(value) {
+		return errInvalidTag("The TagValue you have provided is invalid.")
+	}
+	return nil
+}
+
 // parseTagging reads and validates an S3 XML Tagging body against maxTags and
 // S3 key/value constraints.
 func parseTagging(r *http.Request, maxTags int) (map[string]string, error) {
@@ -52,11 +64,8 @@ func parseTagging(r *http.Request, maxTags int) (map[string]string, error) {
 	}
 	tags := make(map[string]string, len(doc.TagSet.Tags))
 	for _, t := range doc.TagSet.Tags {
-		if t.Key == "" || utf8.RuneCountInString(t.Key) > maxTagKeyLen || strings.HasPrefix(t.Key, "aws:") || !isValidTagText(t.Key) {
-			return nil, errInvalidTag("The TagKey you have provided is invalid.")
-		}
-		if utf8.RuneCountInString(t.Value) > maxTagValueLen || !isValidTagText(t.Value) {
-			return nil, errInvalidTag("The TagValue you have provided is invalid.")
+		if err := validateTag(t.Key, t.Value); err != nil {
+			return nil, err
 		}
 		if _, dup := tags[t.Key]; dup {
 			return nil, errInvalidTag("Cannot provide multiple Tags with the same key.")
