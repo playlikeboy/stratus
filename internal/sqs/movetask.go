@@ -77,29 +77,42 @@ func (s *Service) StartMessageMoveTask(sourceARN, destinationARN string, maxPerS
 		resolveDest = func(*message) (*queue, error) { return to, nil }
 	} else {
 		resolveDest = func(m *message) (*queue, error) {
+			// A message that came from a source queue goes back to that
+			// queue only: if it is gone, the move fails rather than send the
+			// message to another source.
 			if m.deadLetterSource != "" {
 				if srcName, err := s.parseQueueARN("DeadLetterQueueSourceArn", m.deadLetterSource); err == nil {
 					if src, err := s.queueLocked(srcName); err == nil && src != from && src.cfg.fifo == from.cfg.fifo {
 						return src, nil
 					}
 				}
+				return nil, errResourceNotFound("The original source queue for a message no longer exists; specify DestinationArn.")
 			}
+			// A message sent straight to the dead-letter queue has no source;
+			// it goes to the only queue that uses this one, if there is one.
 			if len(sources) == 1 {
 				return sources[0], nil
-			}
-			if m.deadLetterSource != "" {
-				return nil, errResourceNotFound("The original source queue for a message no longer exists; specify DestinationArn.")
 			}
 			return nil, errUnsupportedOperation("Cannot determine the destination queue for all messages; specify DestinationArn.")
 		}
 	}
 
+	handle, _, err := s.moveMessagesLocked(from, destinationARN, maxPerSecond, resolveDest)
+	return handle, err
+}
+
+// moveMessagesLocked moves the available messages of the dead-letter queue
+// from to the queues resolveDest picks and records the move as a COMPLETED
+// task of from, so that ListMessageMoveTasks and the web panel show it. An
+// empty destinationARN means each message went back to its original source.
+// It returns the task's handle and how many messages it moved.
+func (s *Service) moveMessagesLocked(from *queue, destinationARN string, maxPerSecond *int, resolveDest func(*message) (*queue, error)) (string, int, error) {
 	now := s.clock.Now()
 	moved, err := s.redriveMessagesLocked(from, resolveDest, now)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-
+	sourceARN := s.arn(from.name)
 	handle := newTaskHandle(sourceARN)
 	recordMoveTaskLocked(from, moveTask{
 		taskHandle:     handle,
@@ -110,7 +123,7 @@ func (s *Service) StartMessageMoveTask(sourceARN, destinationARN string, maxPerS
 		moved:          int64(moved),
 		startedAt:      now,
 	})
-	return handle, nil
+	return handle, moved, nil
 }
 
 // ListMessageMoveTasks returns up to maxResults (default 1, max 10) most recent
@@ -133,6 +146,23 @@ func (s *Service) ListMessageMoveTasks(sourceARN string, maxResults *int) ([]Mov
 	if err != nil {
 		return nil, err
 	}
+	return q.recentMoveTasks(limit), nil
+}
+
+// MoveTasks returns the message move tasks kept for the queue name (at most
+// the last 10), newest first, as ListMessageMoveTasks reports them.
+func (s *Service) MoveTasks(name string) ([]MoveTask, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, err := s.queueLocked(name)
+	if err != nil {
+		return nil, err
+	}
+	return q.recentMoveTasks(maxMoveTaskHistory), nil
+}
+
+// recentMoveTasks returns up to limit of q's move tasks, newest first.
+func (q *queue) recentMoveTasks(limit int) []MoveTask {
 	count := min(limit, len(q.moveTasks))
 	out := make([]MoveTask, 0, count)
 	for i := len(q.moveTasks) - 1; i >= 0 && len(out) < limit; i-- {
@@ -153,7 +183,7 @@ func (s *Service) ListMessageMoveTasks(sourceARN string, maxResults *int) ([]Mov
 		}
 		out = append(out, entry)
 	}
-	return out, nil
+	return out
 }
 
 // CancelMessageMoveTask rejects cancellation of completed or unknown tasks with
@@ -184,7 +214,7 @@ func (s *Service) parseQueueARN(param, arn string) (string, error) {
 	if len(parts) != 6 || parts[0] != "arn" || parts[1] == "" || parts[2] != "sqs" || parts[3] == "" || parts[4] == "" || parts[5] == "" {
 		return "", errInvalidAddress("Value " + arn + " for parameter " + param + " is invalid. Reason: Must be a valid SQS queue ARN.")
 	}
-	if parts[1] != "aws" || parts[3] != s.identity.Region || parts[4] != s.identity.Account {
+	if arn != s.arn(parts[5]) {
 		return "", errResourceNotFound("The specified queue does not exist.")
 	}
 	return parts[5], nil

@@ -436,8 +436,8 @@ func TestQueryProtocolMessageMoveTasks(t *testing.T) {
 	}
 
 	status, body = call("Action", "CancelMessageMoveTask", "TaskHandle", handle)
-	if status != http.StatusNotFound {
-		t.Fatalf("CancelMessageMoveTask status = %d, want %d: %s", status, http.StatusNotFound, body)
+	if status != http.StatusBadRequest {
+		t.Fatalf("CancelMessageMoveTask status = %d, want %d: %s", status, http.StatusBadRequest, body)
 	}
 	wantContains(t, body, "<ErrorResponse", "<Type>Sender</Type>", "<Code>ResourceNotFoundException</Code>")
 
@@ -454,4 +454,76 @@ func TestQueryProtocolMessageMoveTasks(t *testing.T) {
 		t.Fatalf("ReceiveMessage status = %d: %s", status, body)
 	}
 	wantContains(t, body, "<Body>payload</Body>")
+}
+
+// A message whose original source queue is gone must not be moved to the
+// remaining source: orders and payments share jobs-dlq, a payments message
+// lands in the DLQ, then payments is deleted.
+func TestSDKMessageMoveTasksOriginalSourceGone(t *testing.T) {
+	c := newSDKClient(t)
+	dlq := createQueue(t, c, "jobs-dlq", nil)
+	dlqARN := queueARN(t, c, dlq)
+	policy := `{"deadLetterTargetArn":"` + dlqARN + `","maxReceiveCount":"1"}`
+	orders := createQueue(t, c, "orders", map[string]string{"RedrivePolicy": policy})
+	payments := createQueue(t, c, "payments", map[string]string{"RedrivePolicy": policy})
+
+	deadLetterOne(t, c, payments, "payment-1")
+	if _, err := c.DeleteQueue(t.Context(), &awssqs.DeleteQueueInput{QueueUrl: payments}); err != nil {
+		t.Fatalf("DeleteQueue(payments): %v", err)
+	}
+
+	_, err := c.StartMessageMoveTask(t.Context(), &awssqs.StartMessageMoveTaskInput{SourceArn: aws.String(dlqARN)})
+	var notFound *types.ResourceNotFoundException
+	if !errors.As(err, &notFound) {
+		t.Fatalf("move with the original source gone = %v, want *types.ResourceNotFoundException", err)
+	}
+	if got, err := c.ReceiveMessage(t.Context(), &awssqs.ReceiveMessageInput{QueueUrl: orders, MaxNumberOfMessages: 10}); err != nil || len(got.Messages) != 0 {
+		t.Fatalf("orders received the payments message: %+v, %v", got, err)
+	}
+	if got, err := c.ReceiveMessage(t.Context(), &awssqs.ReceiveMessageInput{QueueUrl: dlq, MaxNumberOfMessages: 10}); err != nil ||
+		len(got.Messages) != 1 || aws.ToString(got.Messages[0].Body) != "payment-1" {
+		t.Fatalf("the message should stay in the DLQ: %+v, %v", got, err)
+	}
+	tasks, err := c.ListMessageMoveTasks(t.Context(), &awssqs.ListMessageMoveTasksInput{SourceArn: aws.String(dlqARN)})
+	if err != nil || len(tasks.Results) != 0 {
+		t.Fatalf("a failed move was recorded: %+v, %v", tasks, err)
+	}
+}
+
+// In-flight messages stay in the DLQ, and their receipt handles keep working.
+func TestSDKMessageMoveTasksLeaveInFlightMessages(t *testing.T) {
+	c := newSDKClient(t)
+	dlq := createQueue(t, c, "dlq", nil)
+	dlqARN := queueARN(t, c, dlq)
+	src := createQueue(t, c, "src", map[string]string{
+		"RedrivePolicy": `{"deadLetterTargetArn":"` + dlqARN + `","maxReceiveCount":"1"}`,
+	})
+	deadLetterOne(t, c, src, "first")
+	deadLetterOne(t, c, src, "second")
+
+	inFlight, err := c.ReceiveMessage(t.Context(), &awssqs.ReceiveMessageInput{QueueUrl: dlq, VisibilityTimeout: 60})
+	if err != nil || len(inFlight.Messages) != 1 {
+		t.Fatalf("receive from DLQ: %+v, %v", inFlight, err)
+	}
+	held := aws.ToString(inFlight.Messages[0].Body)
+
+	if _, err := c.StartMessageMoveTask(t.Context(), &awssqs.StartMessageMoveTaskInput{SourceArn: aws.String(dlqARN)}); err != nil {
+		t.Fatalf("StartMessageMoveTask: %v", err)
+	}
+	tasks, err := c.ListMessageMoveTasks(t.Context(), &awssqs.ListMessageMoveTasksInput{SourceArn: aws.String(dlqARN)})
+	if err != nil || len(tasks.Results) != 1 || tasks.Results[0].ApproximateNumberOfMessagesMoved != 1 {
+		t.Fatalf("ListMessageMoveTasks = %+v, %v, want 1 message moved", tasks, err)
+	}
+	moved, err := c.ReceiveMessage(t.Context(), &awssqs.ReceiveMessageInput{QueueUrl: src, MaxNumberOfMessages: 10})
+	if err != nil || len(moved.Messages) != 1 || aws.ToString(moved.Messages[0].Body) == held {
+		t.Fatalf("src = %+v, %v, want only the message that was not in flight", moved, err)
+	}
+	if _, err := c.DeleteMessage(t.Context(), &awssqs.DeleteMessageInput{
+		QueueUrl: dlq, ReceiptHandle: inFlight.Messages[0].ReceiptHandle,
+	}); err != nil {
+		t.Fatalf("deleting the in-flight message with its receipt handle: %v", err)
+	}
+	if got, err := c.ReceiveMessage(t.Context(), &awssqs.ReceiveMessageInput{QueueUrl: dlq, MaxNumberOfMessages: 10}); err != nil || len(got.Messages) != 0 {
+		t.Fatalf("DLQ after deleting the in-flight message: %+v, %v", got, err)
+	}
 }

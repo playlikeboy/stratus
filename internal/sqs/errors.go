@@ -105,7 +105,7 @@ func errBatchTooLong(size int) *awsapi.Error {
 
 func errResourceNotFound(message string) *awsapi.Error {
 	return &awsapi.Error{
-		Status:    http.StatusNotFound,
+		Status:    http.StatusBadRequest,
 		Code:      "ResourceNotFoundException",
 		QueryCode: "ResourceNotFoundException",
 		Message:   message,
